@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: MIT
+#![dialect(Rust)]
+use std::io::{self, Read, Write};
+
+// Little-endian u32 stream. Each record starts with mode and two word
+// counts. Buffer output so a bad record cannot return a partial batch.
+fn evaluate(data: &[u32], out: &mut Vec<u8>) -> bool {
+    let mut pos = 0usize;
+    while pos < data.len() {
+        if data.len() - pos < 3 { return false; }
+        let op = data[pos];
+        let n = data[pos + 1] as usize;
+        let m = data[pos + 2] as usize;
+        pos += 3;
+        if n + m > data.len() - pos { return false; }
+        let a = &data[pos..pos + n];
+        let b = &data[pos + n..pos + n + m];
+        pos += n + m;
+        if op == 22 {
+            if !kernel::run(a, b, out) { return false; }
+        } else { return false; }
+    }
+    true
+}
+
+fn main() {
+    let mut bytes = Vec::new();
+    io::stdin().take(16777217u64).read_to_end(&mut bytes).unwrap();
+    if bytes.len() > 16777216 || bytes.len() % 4 != 0 { std::process::exit(2); }
+    let mut data = Vec::with_capacity(bytes.len() / 4);
+    for x in bytes.chunks_exact(4) {
+        data.push(u32::from_le_bytes([x[0], x[1], x[2], x[3]]));
+    }
+    let mut out = Vec::new();
+    if !evaluate(&data, &mut out) { std::process::exit(2); }
+    io::stdout().write_all(&out).unwrap();
+}
+
+mod kernel {
+    #![dialect(Rust)]
+
+    mod calendar {
+        #![dialect(Rattle)]
+
+        // Input remainders are year modulo 4, 100 and 400 respectively.
+        #[total]
+        pub fn february(r4: u32, r100: u32, r400: u32) -> u32
+            ensures { 0 < r4 → result ≡ 28 }
+            ensures { r4 ≡ 0 → 0 < r100 → result ≡ 29 }
+            ensures { r4 ≡ 0 → r100 ≡ 0 → 0 < r400 → result ≡ 28 }
+            ensures { r4 ≡ 0 → r100 ≡ 0 → r400 ≡ 0 → result ≡ 29 }
+        {
+            if r4 > 0 { 28 }
+            else if r100 > 0 { 29 }
+            else if r400 > 0 { 28 }
+            else { 29 }
+        }
+    }
+
+    // One packed (u16 year, u8 month, u8 day) per input word. All dates use
+    // the proleptic Gregorian calendar, including dates before October 1582.
+    pub fn run(a: &[u32], b: &[u32], out: &mut Vec<u8>) -> bool {
+        if !b.is_empty() || a.len() > 1000000 || out.len() + 8 * a.len() > 8000000 {
+            return false;
+        }
+        let before = [0u32, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365];
+        for &word in a {
+            let year = word & 65535;
+            let month = ((word >> 16) & 255) as usize;
+            let day = word >> 24;
+            if year == 0 || year > 9999 || month == 0 || month > 12 { return false; }
+            let extra = calendar::february(year % 4, year % 100, year % 400) - 28;
+            let month_days = before[month] - before[month - 1]
+                + if month == 2 { extra } else { 0 };
+            if day == 0 || day > month_days { return false; }
+            let y = year - 1;
+            let ordinal = 365 * y + y / 4 - y / 100 + y / 400
+                + before[month - 1] + day + if month > 2 { extra } else { 0 };
+            let jd = 1721424.5f64 + ordinal as f64;
+            out.extend_from_slice(&jd.to_bits().to_le_bytes());
+        }
+        true
+    }
+}
+
